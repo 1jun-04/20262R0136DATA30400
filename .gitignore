@@ -1,0 +1,43 @@
+# data (download separately per README)
+data/
+project_release/
+
+# outputs
+outputs/
+checkpoints/
+embeddings/
+*.pt
+*.pth
+*.npy
+*.faiss
+
+# submissions
+submissions/
+*_final.csv
+
+# python
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+
+# env
+.env
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# logs
+logs/
+*.log
+
+# large intermediate
+*.pkl
+*.joblib

@@ -1,0 +1,9 @@
+numpy
+pandas
+scikit-learn
+tqdm
+torch
+transformers
+sentence-transformers
+rank_bm25
+faiss-cpu
