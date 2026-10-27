@@ -1,15 +1,15 @@
-"""Cross-encoder reranker fine-tuned with pairwise contrastive loss.
+"""Learning-to-rank: fine-tune the bi-encoder on (reviews, product) pairs.
 
-Stage 1 (dense/BM25) retrieves top-N candidates per query. This script trains a
-cross-encoder on (query, candidate_doc) pairs with the gold product as positive
-and hard negatives mined from the top-N (excluding gold). Loss: InfoNCE.
-
-Base model: `cross-encoder/ms-marco-MiniLM-L-6-v2` — MSMARCO-trained, not
-fine-tuned on Amazon review data.
+Each training query (5 reviews concatenated) has one positive product and
+`n_neg` hard negatives sampled from its stage-1 top-100 candidates (gold
+removed). Loss is InfoNCE over [positive, hard negatives, in-batch positives
+of other queries]. After every epoch the catalog is re-encoded and the
+held-out split is scored by full retrieval; the best epoch is used for test.
 """
 import argparse
 import copy
-import json
+import csv
+import random
 from pathlib import Path
 
 import numpy as np
@@ -17,186 +17,179 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
 
 from bm25 import doc_from_item, query_from_instance, write_submission
 from utils.io import load_catalog, load_train, load_test
 from utils.metrics import recall_at_k
 from utils.seed import seed_all
 
-BASE_MODEL = "sentence-transformers/all-MiniLM-L6-v2"  # bi-encoder for scoring
-MAX_LEN_Q = 256
-MAX_LEN_D = 256
+BASE_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
 
-class RankingPairDataset(Dataset):
-    """One training example = (query_text, positive_doc, [negatives])."""
+def read_candidates(path: Path) -> dict[str, list[str]]:
+    with path.open("r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        cols = [c for c in reader.fieldnames if c.startswith("item_id_")]
+        return {row["query_id"]: [row[c] for c in cols] for row in reader}
 
-    def __init__(self, train: list[dict], catalog: list[dict], candidates: dict[str, list[str]],
-                 n_neg: int = 7):
+
+class PairDataset(Dataset):
+    def __init__(self, train, catalog_by_id, candidates, n_neg, neg_start, seed=42):
         self.train = train
-        self.catalog_by_id = {c["item_id"]: c for c in catalog}
+        self.catalog_by_id = catalog_by_id
         self.candidates = candidates
         self.n_neg = n_neg
+        self.neg_start = neg_start
+        self.rng = random.Random(seed)
 
     def __len__(self):
         return len(self.train)
 
     def __getitem__(self, idx):
         inst = self.train[idx]
-        q = query_from_instance(inst)
-        pos_id = inst["item_id"]
-        pos_doc = doc_from_item(self.catalog_by_id[pos_id])
-
-        # mine hard negatives: top candidates minus the positive
-        pool = [cid for cid in self.candidates[inst["query_id"]] if cid != pos_id]
-        if len(pool) < self.n_neg:
-            # fall back to random catalog ids
-            pool = pool + list(np.random.choice(
-                list(self.catalog_by_id.keys()), self.n_neg - len(pool), replace=False
-            ))
-        neg_ids = pool[:self.n_neg]
-        neg_docs = [doc_from_item(self.catalog_by_id[nid]) for nid in neg_ids]
-        return {"query": q, "pos_doc": pos_doc, "neg_docs": neg_docs}
-
-
-def mean_pool(output, attention_mask):
-    tok = output.last_hidden_state
-    mask = attention_mask.unsqueeze(-1).float()
-    return (tok * mask).sum(1) / mask.sum(1).clamp(min=1e-9)
+        gold = inst["item_id"]
+        pool = [c for c in self.candidates[inst["query_id"]][self.neg_start:] if c != gold]
+        negs = self.rng.sample(pool, self.n_neg)
+        return {
+            "query": query_from_instance(inst),
+            "pos": doc_from_item(self.catalog_by_id[gold]),
+            "negs": [doc_from_item(self.catalog_by_id[n]) for n in negs],
+        }
 
 
 class BiEncoder(torch.nn.Module):
-    def __init__(self, name=BASE_MODEL):
+    def __init__(self, name):
         super().__init__()
         self.backbone = AutoModel.from_pretrained(name)
 
-    def encode(self, input_ids, attention_mask):
-        out = self.backbone(input_ids=input_ids, attention_mask=attention_mask)
-        emb = mean_pool(out, attention_mask)
-        return F.normalize(emb, dim=-1)
+    def forward(self, input_ids, attention_mask, **_):
+        h = self.backbone(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+        m = attention_mask.unsqueeze(-1).to(h.dtype)
+        return F.normalize((h * m).sum(1) / m.sum(1).clamp(min=1e-9), dim=-1)
 
 
-def collate(batch, tokenizer):
-    queries = [b["query"] for b in batch]
-    pos_docs = [b["pos_doc"] for b in batch]
-    neg_docs = [doc for b in batch for doc in b["neg_docs"]]
-    n_neg = len(batch[0]["neg_docs"])
-
-    q_enc = tokenizer(queries, padding=True, truncation=True, max_length=MAX_LEN_Q, return_tensors="pt")
-    p_enc = tokenizer(pos_docs, padding=True, truncation=True, max_length=MAX_LEN_D, return_tensors="pt")
-    n_enc = tokenizer(neg_docs, padding=True, truncation=True, max_length=MAX_LEN_D, return_tensors="pt")
-    return q_enc, p_enc, n_enc, n_neg
+def make_collate(tokenizer, max_len):
+    def collate(batch):
+        tok = lambda xs: tokenizer(xs, padding=True, truncation=True,
+                                   max_length=max_len, return_tensors="pt")
+        docs = [b["pos"] for b in batch] + [d for b in batch for d in b["negs"]]
+        return tok([b["query"] for b in batch]), tok(docs)
+    return collate
 
 
-def info_nce(q_emb, pos_emb, neg_emb, n_neg, temperature=0.05):
-    B = q_emb.size(0)
-    neg_emb = neg_emb.view(B, n_neg, -1)  # (B, n_neg, D)
-    pos_logit = (q_emb.unsqueeze(1) * pos_emb.unsqueeze(1)).sum(-1)  # (B, 1)
-    neg_logit = (q_emb.unsqueeze(1) * neg_emb).sum(-1)               # (B, n_neg)
-    logits = torch.cat([pos_logit, neg_logit], dim=1) / temperature
-    labels = torch.zeros(B, dtype=torch.long, device=q_emb.device)
-    return F.cross_entropy(logits, labels)
+def contrastive_loss(q, d, n_neg, tau):
+    """q: (B, D). d: (B + B*n_neg, D) = [positives; negatives grouped per query]."""
+    B = q.size(0)
+    pos, neg = d[:B], d[B:].view(B, n_neg, -1)
+    in_batch = q @ pos.T                                   # (B, B), diagonal = gold
+    hard = torch.einsum("bd,bnd->bn", q, neg)              # (B, n_neg)
+    logits = torch.cat([in_batch, hard], dim=1) / tau
+    return F.cross_entropy(logits, torch.arange(B, device=q.device))
 
 
-def read_candidates(csv_path: Path, k: int) -> dict[str, list[str]]:
-    import csv as _csv
-    cand = {}
-    with csv_path.open("r", encoding="utf-8") as f:
-        reader = _csv.DictReader(f)
-        for row in reader:
-            cand[row["query_id"]] = [row[f"item_id_{i}"] for i in range(1, k + 1)]
-    return cand
-
-
-def rerank_with_bi(model: BiEncoder, tokenizer, queries: list[str], docs_per_query: list[list[str]],
-                   device: str, k: int = 10) -> list[list[int]]:
-    """Return reordered indices (into docs_per_query[i]) ranked by trained bi-encoder."""
+@torch.no_grad()
+def encode_texts(model, tokenizer, texts, device, max_len, bs=256):
     model.eval()
-    ranked = []
-    with torch.no_grad():
-        for q, docs in tqdm(list(zip(queries, docs_per_query)), desc="rerank"):
-            q_enc = tokenizer([q], padding=True, truncation=True, max_length=MAX_LEN_Q, return_tensors="pt").to(device)
-            d_enc = tokenizer(docs, padding=True, truncation=True, max_length=MAX_LEN_D, return_tensors="pt").to(device)
-            q_emb = model.encode(q_enc["input_ids"], q_enc["attention_mask"])
-            d_emb = model.encode(d_enc["input_ids"], d_enc["attention_mask"])
-            scores = (q_emb @ d_emb.T).squeeze(0).cpu().numpy()
-            order = np.argsort(-scores)
-            ranked.append(order[:k].tolist())
-    return ranked
+    out = []
+    for i in tqdm(range(0, len(texts), bs), desc="encode", leave=False):
+        enc = tokenizer(texts[i:i + bs], padding=True, truncation=True,
+                        max_length=max_len, return_tensors="pt").to(device)
+        with torch.autocast(device_type=device, enabled=device == "cuda"):
+            out.append(model(**enc).float())
+    return torch.cat(out)
+
+
+@torch.no_grad()
+def search(q_emb, doc_emb, k, block=1024):
+    return torch.cat([(q_emb[i:i + block] @ doc_emb.T).topk(k, dim=1).indices
+                      for i in range(0, len(q_emb), block)]).cpu().numpy()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--candidates-train", type=Path, required=True,
-                        help="train-side candidates CSV: query_id -> top-K item_ids")
-    parser.add_argument("--candidates-test", type=Path, required=True)
-    parser.add_argument("--candidate-k", type=int, default=100,
-                        help="number of candidates per query available in the files")
-    parser.add_argument("--n-neg", type=int, default=7)
-    parser.add_argument("--epochs", type=int, default=1)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--lr", type=float, default=2e-5)
-    parser.add_argument("--submit", type=Path, default=Path("submissions/rerank.csv"))
-    parser.add_argument("--ckpt", type=Path, default=Path("outputs/rerank.pt"))
-    args = parser.parse_args()
+    p = argparse.ArgumentParser()
+    p.add_argument("--cand-train", type=Path, default=Path("outputs/cand_train_top100.csv"))
+    p.add_argument("--val-size", type=int, default=2000)
+    p.add_argument("--n-neg", type=int, default=7)
+    p.add_argument("--neg-start", type=int, default=0, help="skip the top-N candidates when sampling negatives")
+    p.add_argument("--epochs", type=int, default=3)
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--lr", type=float, default=2e-5)
+    p.add_argument("--tau", type=float, default=0.05)
+    p.add_argument("--max-len", type=int, default=256)
+    p.add_argument("--submit", type=Path, default=Path("submissions/finetuned.csv"))
+    p.add_argument("--ckpt", type=Path, default=Path("outputs/finetuned.pt"))
+    args = p.parse_args()
 
     seed_all(42)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"[device] {device}")
 
     catalog = load_catalog()
-    train = load_train()
+    train_all = load_train()
     test = load_test()
+    ids = [c["item_id"] for c in catalog]
+    catalog_by_id = {c["item_id"]: c for c in catalog}
+    doc_texts = [doc_from_item(c) for c in catalog]
 
-    print("[load candidates]")
-    cand_train = read_candidates(args.candidates_train, args.candidate_k)
-    cand_test = read_candidates(args.candidates_test, args.candidate_k)
-    # keep only train instances for which we have candidates
-    train = [t for t in train if t["query_id"] in cand_train]
+    train, val = train_all[:-args.val_size], train_all[-args.val_size:]
+    cand = read_candidates(args.cand_train)
 
     tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)
     model = BiEncoder(BASE_MODEL).to(device)
 
-    ds = RankingPairDataset(train, catalog, cand_train, n_neg=args.n_neg)
-    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True,
-                        collate_fn=lambda b: collate(b, tokenizer))
+    loader = DataLoader(
+        PairDataset(train, catalog_by_id, cand, args.n_neg, args.neg_start),
+        batch_size=args.batch_size, shuffle=True, drop_last=True,
+        collate_fn=make_collate(tokenizer, args.max_len),
+        generator=torch.Generator().manual_seed(42),
+    )
+    optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    total = len(loader) * args.epochs
+    sched = get_linear_schedule_with_warmup(optim, int(0.1 * total), total)
+    scaler = torch.amp.GradScaler(enabled=device == "cuda")
 
-    optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    val_q = [query_from_instance(t) for t in val]
+    val_gold = [t["item_id"] for t in val]
+
+    def evaluate():
+        d = encode_texts(model, tokenizer, doc_texts, device, args.max_len)
+        q = encode_texts(model, tokenizer, val_q, device, args.max_len)
+        preds = [[ids[j] for j in row] for row in search(q, d, 10)]
+        return recall_at_k(preds, val_gold, 10), d
+
+    r10, _ = evaluate()
+    print(f"[epoch 0] val Recall@10={r10:.4f}")
+    best, best_state = r10, copy.deepcopy(model.state_dict())
 
     for epoch in range(1, args.epochs + 1):
         model.train()
-        total, n_batches = 0.0, 0
-        for q_enc, p_enc, n_enc, n_neg in tqdm(loader, desc=f"epoch {epoch}"):
-            q_enc = {k: v.to(device) for k, v in q_enc.items()}
-            p_enc = {k: v.to(device) for k, v in p_enc.items()}
-            n_enc = {k: v.to(device) for k, v in n_enc.items()}
-            q_emb = model.encode(q_enc["input_ids"], q_enc["attention_mask"])
-            p_emb = model.encode(p_enc["input_ids"], p_enc["attention_mask"])
-            ne_emb = model.encode(n_enc["input_ids"], n_enc["attention_mask"])
-            loss = info_nce(q_emb, p_emb, ne_emb, n_neg)
+        running = 0.0
+        for step, (q_enc, d_enc) in enumerate(tqdm(loader, desc=f"epoch {epoch}"), 1):
+            q_enc, d_enc = q_enc.to(device), d_enc.to(device)
+            with torch.autocast(device_type=device, enabled=device == "cuda"):
+                loss = contrastive_loss(model(**q_enc).float(), model(**d_enc).float(),
+                                        args.n_neg, args.tau)
             optim.zero_grad()
-            loss.backward()
-            optim.step()
-            total += loss.item()
-            n_batches += 1
-        print(f"[epoch {epoch}] loss={total / n_batches:.4f}")
+            scaler.scale(loss).backward()
+            scaler.step(optim)
+            scaler.update()
+            sched.step()
+            running += loss.item()
+        r10, _ = evaluate()
+        print(f"[epoch {epoch}] loss={running / len(loader):.4f}  val Recall@10={r10:.4f}"
+              + ("  *" if r10 > best else ""))
+        if r10 > best:
+            best, best_state = r10, copy.deepcopy(model.state_dict())
 
+    model.load_state_dict(best_state)
     args.ckpt.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), args.ckpt)
-    print(f"[save] {args.ckpt}")
+    torch.save(best_state, args.ckpt)
+    print(f"[best] val Recall@10={best:.4f}  -> {args.ckpt}")
 
-    # --- rerank test ---
-    catalog_by_id = {c["item_id"]: c for c in catalog}
-    test_qids = [t["query_id"] for t in test]
-    test_queries = [query_from_instance(t) for t in test]
-    test_docs = [[doc_from_item(catalog_by_id[cid]) for cid in cand_test[qid]]
-                 for qid, t in zip(test_qids, test)]
-
-    orders = rerank_with_bi(model, tokenizer, test_queries, test_docs, device, k=10)
-    preds = [[cand_test[qid][i] for i in order]
-             for qid, order in zip(test_qids, orders)]
-    write_submission(args.submit, test_qids, preds, k=10)
+    d = encode_texts(model, tokenizer, doc_texts, device, args.max_len)
+    q = encode_texts(model, tokenizer, [query_from_instance(t) for t in test], device, args.max_len)
+    preds = [[ids[j] for j in row] for row in search(q, d, 10)]
+    write_submission(args.submit, [t["query_id"] for t in test], preds, k=10)
     print(f"[save] {args.submit}")
 
 
