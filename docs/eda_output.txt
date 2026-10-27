@@ -1,0 +1,37 @@
+[sizes] catalog=50,000  train=20,000  test=19,858  taxonomy=500
+
+[catalog field completeness]
+  title        empty:      0 (0.0%)
+  store        empty:     28 (0.1%)
+  features     empty:  1,229 (2.5%)
+  description  empty: 19,837 (39.7%)
+  title        len  min=6  med=122  mean=120  max=476
+  features     len  min=0  med=711  mean=778  max=4669
+  description  len  min=0  med=179  mean=410  max=20482
+
+[instance structure]
+  train #reviews per instance: {5: 20000}
+  test  #reviews per instance: {5: 19858}
+  train review text len (chars): min=40  med=265  mean=407  max=17274
+  test  review text len (chars): min=40  med=273  mean=427  max=20565
+  train rating counts: {1: 12289, 2: 5932, 3: 8426, 4: 13517, 5: 59836}
+  verified_purchase: 89,084/100,000 (89.1%)
+  helpful_vote: med=1  mean=6.74  max=17380  nonzero=67.5%
+
+[train vs catalog]
+  train unique item_ids: 20,000
+  train items in catalog: 20,000 (100.0%)
+  catalog items NOT in train (unseen): 30,000 (60.0%)
+  max instances per item: 1, items with >1 instance: 0
+
+[categories]
+  unique category_paths in train: 500
+  category_paths in taxonomy: 500
+  top 10 train categories:
+      190  (depth 4)  Kitchen & Dining > Dining & Entertaining > Glassware & Drinkware > Cups, Mugs, & Saucers
+Traceback (most recent call last):
+  File "C:\Users\USER\Desktop\준서 공부\26-2\빅데이터분석\Final\20262R0136DATA30400\src\eda.py", line 101, in <module>
+    main()
+  File "C:\Users\USER\Desktop\준서 공부\26-2\빅데이터분석\Final\20262R0136DATA30400\src\eda.py", line 94, in main
+    print(f"    {cnt:>5}  (depth {depth})  {cat}")
+UnicodeEncodeError: 'cp949' codec can't encode character '\xe9' in position 28: illegal multibyte sequence
