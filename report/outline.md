@@ -66,15 +66,7 @@ BM25 + Dense RRF | TBD | TBD
 - Pick one query where gold item was outside top-10 or ranked below a near-duplicate.
 - Likely reason: multiple products share key terms; the discriminating detail is a product dimension or SKU-level feature.
 
-### 5.3 Design-related discussion
-> As a product-design observation grounded in the shower-curtain example in Figure 1,
-> the tropical floral motif introduces warm, organically shaped color patches that
-> psychologically evoke sunlight, foliage, and seaside imagery, which combines with
-> the enclosed shower space to foster a relaxing bathroom atmosphere.
-
-(Required by the project brief; placed inside the discussion section so it reads naturally.)
-
-### 5.4 Methodological insights
+### 5.3 Methodological insights
 - Why dense retrieval dominates BM25 here (semantic rather than lexical overlap).
 - When learning-to-rank helps the most (ties among semantically-close items).
 - Limitations: unseen catalog items; description absent for 40% of products; distant category confusions.
@@ -89,7 +81,6 @@ BM25 + Dense RRF | TBD | TBD
 
 ### Writing checklist
 - [ ] Framework figure (section 2.1)
-- [ ] Shower-curtain sentence present (section 5.3)
 - [ ] BM25, dense, L2R each have a row in the results table
 - [ ] Both a success and a failure case documented
 - [ ] At most 8 pages; references on page 9+ allowed
