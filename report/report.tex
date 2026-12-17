@@ -251,22 +251,25 @@ by SONGMICS, only at rank 50; its top candidate was a ten-tier shoe tower by ano
 is at rank 1 (fused probability 0.147, next candidate 0.134). Many shoe racks share almost the same words (``tiers'',
 ``space saving'', ``holds pairs of shoes''), which is why one vector for the whole query is not enough. The per-review
 cross-encoders can match a single review against details of the product text such as the number of tiers, the fabric
-material and the capacity. \todo{check the five reviews of TR18012 and name the detail (e.g.\ number of tiers, material,
-size) that matches the gold product; one sentence.}
+material and the capacity. None of the five reviews names the brand, the colour or
+the exact number of tiers; three talk about the shelves and the assembly, two about how many pairs of shoes fit, and one
+about the fabric cover. Each of these details is weak alone, but matched review by review against the product text
+(``non-woven fabric'', ``holds 20--25 pairs'') they add up, which a single query vector averages away.
 
 \paragraph{Failure: Leyden window film (TR18672).} The gold product is a static-cling 3D window film by Leyden in
 90$\times$200\,cm, ranked 28th. The top two predictions are the same Leyden film in 17.7$\times$72 inches and a similar
 pebble-pattern film by another seller. The three products share the store or the pattern name and almost all feature
-text; they differ mainly in size. \todo{check whether the reviews of TR18672 mention the size; if not, write that the
-reviews describe the look and the static cling, which all variants share.} Such variants are hard for every model
+text; they differ mainly in size. The reviews do not help here: all five mention privacy,
+two the static cling and two the door or bathroom where the film was used, and the only number with a unit in the
+reviews matches none of the candidates' dimensions. Such variants are hard for every model
 because the distinguishing attribute is rarely written in a review. This also explains why skipping the closest
 candidates as negatives hurt: they are exactly the variants the reranker must learn to separate.
 
 \paragraph{Error patterns.} Recall@10 grows with review length, from 0.736 for the shortest quarter of queries (fewer
 than 39 words per review) to 0.830 for the longest quarter (more than 93): short reviews (``works great'') carry little
 product-specific information. It also differs by category: Furniture (0.596) and Storage \& Organization (0.656) are
-hardest, with many near-identical items that differ in size or colour, while Vacuums \& Floor Care (0.849) and Heating,
-Cooling \& Air Quality (0.885) are easier because reviews mention model-specific functions. Gold products with an empty
+hardest, and the failure above suggests one reason: these categories contain many similar items that differ in size or
+colour, which reviews rarely state. Vacuums \& Floor Care (0.849) and Heating, Cooling \& Air Quality (0.885) are easier. Gold products with an empty
 description are slightly more common among misses (44.2\%) than among hits (39.0\%).
 
 \paragraph{Limitations.} (1) The evidence model and the cap rely on properties of this dataset (about half of the targets
