@@ -9,6 +9,7 @@ held-out split is scored by full retrieval; the best epoch is used for test.
 import argparse
 import copy
 import csv
+import json
 import random
 from pathlib import Path
 
@@ -35,26 +36,53 @@ def read_candidates(path: Path) -> dict[str, list[str]]:
 
 
 class PairDataset(Dataset):
-    def __init__(self, train, catalog_by_id, candidates, n_neg, neg_start, seed=42):
+    def __init__(self, train, catalog_by_id, candidates, n_neg, neg_start, seed=42,
+                 neg_depth=100, shuffle_prob=0.0, drop_prob=0.0, single_prob=0.0, teacher=None):
+        self.teacher = teacher
         self.train = train
         self.catalog_by_id = catalog_by_id
         self.candidates = candidates
         self.n_neg = n_neg
         self.neg_start = neg_start
+        self.neg_depth = neg_depth
+        self.shuffle_prob = shuffle_prob
+        self.drop_prob = drop_prob
+        self.single_prob = single_prob
         self.rng = random.Random(seed)
 
     def __len__(self):
         return len(self.train)
 
+    def make_query(self, inst):
+        texts = [r["text"] for r in inst["reviews"]]
+        u = self.rng.random()
+        if u < self.single_prob:
+            return self.rng.choice(texts)
+        if self.rng.random() < self.drop_prob:
+            texts = self.rng.sample(texts, self.rng.randint(2, len(texts) - 1))
+        elif self.rng.random() < self.shuffle_prob:
+            texts = self.rng.sample(texts, len(texts))
+        return " ".join(texts)
+
     def __getitem__(self, idx):
         inst = self.train[idx]
         gold = inst["item_id"]
-        pool = [c for c in self.candidates[inst["query_id"]][self.neg_start:] if c != gold]
-        negs = self.rng.sample(pool, self.n_neg)
+        teacher = None
+        if self.teacher is not None:
+            # teacher list = [gold, top-K non-gold candidates]; scores from the cross-encoder
+            t_ids, t_scores = self.teacher[inst["query_id"]]
+            pick = self.rng.sample(range(1 + self.neg_start, len(t_ids)), self.n_neg)
+            negs = [t_ids[j] for j in pick]
+            teacher = [float(t_scores[0])] + [float(t_scores[j]) for j in pick]
+        else:
+            cands = self.candidates[inst["query_id"]][self.neg_start:self.neg_depth]
+            pool = [c for c in cands if c != gold]
+            negs = self.rng.sample(pool, self.n_neg)
         return {
-            "query": query_from_instance(inst),
+            "query": self.make_query(inst),
             "pos": doc_from_item(self.catalog_by_id[gold]),
             "negs": [doc_from_item(self.catalog_by_id[n]) for n in negs],
+            "teacher": teacher,
         }
 
 
@@ -74,8 +102,25 @@ def make_collate(tokenizer, max_len):
         tok = lambda xs: tokenizer(xs, padding=True, truncation=True,
                                    max_length=max_len, return_tensors="pt")
         docs = [b["pos"] for b in batch] + [d for b in batch for d in b["negs"]]
-        return tok([b["query"] for b in batch]), tok(docs)
+        teacher = (torch.tensor([b["teacher"] for b in batch])
+                   if batch[0]["teacher"] is not None else torch.zeros(0))
+        return tok([b["query"] for b in batch]), tok(docs), teacher
     return collate
+
+
+def distill_loss(q, d, n_neg, tau, teacher, temp):
+    """KL(teacher || student) over each query's [gold, hard negatives]."""
+    B = q.size(0)
+    pos, neg = d[:B], d[B:].view(B, n_neg, -1)
+    student = torch.cat([(q * pos).sum(-1, keepdim=True),
+                         torch.einsum("bd,bnd->bn", q, neg)], dim=1) / tau
+    target = F.softmax(teacher / temp, dim=1)
+    return F.kl_div(F.log_softmax(student, dim=1), target, reduction="batchmean")
+
+
+def load_teacher(path: Path) -> dict:
+    z = np.load(path, allow_pickle=False)
+    return {q: (list(ids), s) for q, ids, s in zip(z["qids"], z["ids"], z["scores"])}
 
 
 def contrastive_loss(q, d, n_neg, tau):
@@ -119,6 +164,22 @@ def main() -> None:
     p.add_argument("--max-len", type=int, default=256)
     p.add_argument("--submit", type=Path, default=Path("submissions/finetuned.csv"))
     p.add_argument("--ckpt", type=Path, default=Path("outputs/finetuned.pt"))
+    p.add_argument("--base-model", default=BASE_MODEL)
+    p.add_argument("--init-ckpt", type=Path, default=None, help="start from a fine-tuned state dict")
+    p.add_argument("--neg-depth", type=int, default=100, help="sample negatives from candidates[neg_start:neg_depth]")
+    p.add_argument("--shuffle-prob", type=float, default=0.0, help="query aug: shuffle review order")
+    p.add_argument("--drop-prob", type=float, default=0.0, help="query aug: keep a random 2-4 review subset")
+    p.add_argument("--single-prob", type=float, default=0.0, help="query aug: use one random review")
+    p.add_argument("--grad-ckpt", action="store_true", help="gradient checkpointing (larger models)")
+    p.add_argument("--full-train", action="store_true",
+                   help="train on all 20k instances for a fixed number of epochs (no model selection)")
+    p.add_argument("--teacher", type=Path, default=None,
+                   help="cross-encoder scores (teacher.py); negatives come from its lists")
+    p.add_argument("--kd-weight", type=float, default=1.0)
+    p.add_argument("--kd-temp", type=float, default=1.0)
+    p.add_argument("--pseudo", type=Path, default=None, help="pseudo-label json (pseudo.py)")
+    p.add_argument("--cand-test", type=Path, default=Path("outputs/cand_test_top100.csv"),
+                   help="negatives for pseudo-labelled test queries")
     args = p.parse_args()
 
     seed_all(42)
@@ -132,13 +193,29 @@ def main() -> None:
     doc_texts = [doc_from_item(c) for c in catalog]
 
     train, val = train_all[:-args.val_size], train_all[-args.val_size:]
+    if args.full_train:
+        train = train_all
     cand = read_candidates(args.cand_train)
+    if args.pseudo:
+        # self-training: unlabeled val/test queries with a confident pseudo-label join training
+        by_qid = {t["query_id"]: t for t in val + test}
+        pseudo = json.loads(args.pseudo.read_text(encoding="utf-8"))
+        train = train + [{**by_qid[r["query_id"]], "item_id": r["item_id"]} for r in pseudo]
+        cand.update(read_candidates(args.cand_test))
+        print(f"[pseudo] +{len(pseudo)} pseudo-labelled queries -> {len(train)} training queries")
 
-    tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)
-    model = BiEncoder(BASE_MODEL).to(device)
+    tokenizer = AutoTokenizer.from_pretrained(args.base_model)
+    model = BiEncoder(args.base_model).to(device)
+    if args.init_ckpt:
+        model.load_state_dict(torch.load(args.init_ckpt, map_location=device))
+    if args.grad_ckpt:
+        model.backbone.gradient_checkpointing_enable()
 
     loader = DataLoader(
-        PairDataset(train, catalog_by_id, cand, args.n_neg, args.neg_start),
+        PairDataset(train, catalog_by_id, cand, args.n_neg, args.neg_start,
+                    neg_depth=args.neg_depth, shuffle_prob=args.shuffle_prob,
+                    drop_prob=args.drop_prob, single_prob=args.single_prob,
+                    teacher=load_teacher(args.teacher) if args.teacher else None),
         batch_size=args.batch_size, shuffle=True, drop_last=True,
         collate_fn=make_collate(tokenizer, args.max_len),
         generator=torch.Generator().manual_seed(42),
@@ -164,17 +241,24 @@ def main() -> None:
     for epoch in range(1, args.epochs + 1):
         model.train()
         running = 0.0
-        for step, (q_enc, d_enc) in enumerate(tqdm(loader, desc=f"epoch {epoch}"), 1):
+        for step, (q_enc, d_enc, teacher) in enumerate(tqdm(loader, desc=f"epoch {epoch}"), 1):
             q_enc, d_enc = q_enc.to(device), d_enc.to(device)
             with torch.autocast(device_type=device, enabled=device == "cuda"):
-                loss = contrastive_loss(model(**q_enc).float(), model(**d_enc).float(),
-                                        args.n_neg, args.tau)
+                q_emb, d_emb = model(**q_enc).float(), model(**d_enc).float()
+                loss = contrastive_loss(q_emb, d_emb, args.n_neg, args.tau)
+                if teacher.numel():
+                    loss = loss + args.kd_weight * distill_loss(
+                        q_emb, d_emb, args.n_neg, args.tau, teacher.to(device), args.kd_temp)
             optim.zero_grad()
             scaler.scale(loss).backward()
             scaler.step(optim)
             scaler.update()
             sched.step()
             running += loss.item()
+        if args.full_train:   # val is part of training data: keep the last epoch
+            print(f"[epoch {epoch}] loss={running / len(loader):.4f}")
+            best_state = copy.deepcopy(model.state_dict())
+            continue
         r10, _ = evaluate()
         print(f"[epoch {epoch}] loss={running / len(loader):.4f}  val Recall@10={r10:.4f}"
               + ("  *" if r10 > best else ""))
