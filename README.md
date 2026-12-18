@@ -37,7 +37,7 @@ Training the five cross-encoders and scoring 200 candidates for every query take
 several GPU-days, so the candidate lists and cross-encoder scores used for the final
 submission are released on Google Drive.
 
-1. Download `final_outputs.zip`: **(link will be added)**
+1. Download `final_outputs.zip` (299 MB): https://drive.google.com/file/d/1SegBXDYU9LrBG4pJBwMbDf-qUEtKW41Y/view
 2. Extract it in the repository root. This creates `outputs/` with the files listed below.
 3. Run
 
@@ -57,7 +57,7 @@ byte for byte in a fresh clone.
 | `ce_review{8,7,3,5}_k200_{val,test}_raw.npy` | the same scores per review (queries x 200 x 5) |
 
 The five cross-encoder checkpoints (`cross_review{2,3,5,7,8}.pt`) are in
-`model_checkpoints.zip` **(link will be added)**. They are not needed for A; they let you
+`model_checkpoints.zip` (1.9 GB): https://drive.google.com/file/d/1MhKyVDkhojwTLWl5LgIdnGUrHA3lfFTh/view . They are not needed for A; they let you
 recompute the score files with `src/review_ce.py --skip-train`.
 
 ### B. Everything from the raw data

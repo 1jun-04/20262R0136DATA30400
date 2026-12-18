@@ -41,3 +41,8 @@ logs/
 # large intermediate
 *.pkl
 *.joblib
+report/*.aux
+report/*.fdb_latexmk
+report/*.fls
+report/*.out
+report/*.pdf
